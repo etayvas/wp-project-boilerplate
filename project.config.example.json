@@ -1,0 +1,13 @@
+{
+    "clientName": "Template Client",
+    "filePrefix": "custom",
+    "sftp": {
+      "host": "ftp.example.com",
+      "port": 21,
+      "protocol": "sftp",
+      "username": "your_user",
+      "password": "XXXX",
+      "remotePath": "/public_html/wp-content/themes/your-theme/"
+    }
+  }
+  

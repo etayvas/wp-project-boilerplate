@@ -1,0 +1,28 @@
+/**
+ * Main Stylesheet
+ * WordPress Theme — compiled to assets/css/main.css via Vite
+ *
+ * Add partials with @use or @import as your theme grows:
+ *   @use 'variables';
+ *   @use 'components/header';
+ */
+
+/* ------------------------------------------------------------------
+   Base / Reset
+   ------------------------------------------------------------------ */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+/* ------------------------------------------------------------------
+   Theme styles — add your rules below
+   ------------------------------------------------------------------ */
+   .etay{
+    color: red;
+   }
+   .etay2{
+      color: red;
+     }

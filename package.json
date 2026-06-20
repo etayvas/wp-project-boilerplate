@@ -1,0 +1,16 @@
+{
+  "name": "wp-project-boilerplate",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "setup": "node scripts/generate-sftp.js",
+    "dev": "npm run setup && vite",
+    "build": "npm run setup && vite build",
+    "watch": "npm run setup && vite build --watch"
+  },
+  "devDependencies": {
+    "sass": "^1.89.0",
+    "vite": "^6.3.5"
+  }
+}

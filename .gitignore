@@ -1,0 +1,14 @@
+# Dependencies
+node_modules/
+package-lock.json
+
+# Environment & Credentials
+.vscode/sftp.json
+project.config.json
+
+# Build Outputs (Optional, but recommended for clean repos)
+assets/
+
+# System Files
+.DS_Store
+Thumbs.db
