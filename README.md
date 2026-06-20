@@ -10,7 +10,7 @@ Do not branch off this repository. For every new client, clone this boilerplate,
 Open Git Bash and run:
 
     # 1. Clone into a new project folder
-    git clone https://github.com/YOUR_USERNAME/wp-project-boilerplate.git my-client-project
+    git clone https://github.com/etayvas/wp-project-boilerplate.git my-client-project
     
     # 2. Enter the folder
     cd my-client-project
