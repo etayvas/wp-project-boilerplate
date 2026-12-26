@@ -5,6 +5,8 @@ package-lock.json
 # Environment & Credentials
 .vscode/sftp.json
 project.config.json
+.env
+.env.*
 
 # Build Outputs (Optional, but recommended for clean repos)
 assets/

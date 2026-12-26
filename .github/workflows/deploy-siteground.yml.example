@@ -1,0 +1,359 @@
+# Template: build a WordPress theme made from wp-project-boilerplate and upload it
+# to its SiteGround theme directory over SSH.
+#
+# This file ends in ".example" on purpose. GitHub Actions only runs workflow files
+# that end in .yml or .yaml, so a project cloned from the boilerplate never starts
+# (and fails) a deploy before its secrets exist.
+# To activate it in a project, rename it and commit the rename:
+#   git mv .github/workflows/deploy-siteground.yml.example .github/workflows/deploy-siteground.yml
+# Leave the ".example" name in wp-project-boilerplate itself.
+# Full instructions: CLOUD-DEPLOY.md
+#
+# Once activated, it runs on every push to main or master (including a PR merge)
+# and on manual dispatch (Actions > Deploy theme to SiteGround > Run workflow).
+# Secrets are passed through the environment and are never printed.
+#
+# Required repository secrets (Settings > Secrets and variables > Actions > Secrets):
+#   SG_HOST        SSH hostname from Site Tools > Devs > SSH Keys Manager > SSH Credentials
+#   SG_PORT        18765 on SiteGround shared hosting
+#   SG_USER        SSH username from the same SSH Credentials panel
+#   SG_SSH_KEY     private half of the dedicated ed25519 deploy key (no passphrase)
+#   SG_THEME_PATH  absolute path of the theme dir, e.g. /home/<user>/www/<domain>/public_html/wp-content/themes/<theme>
+# Optional repository variables (Settings > Secrets and variables > Actions > Variables):
+#   THEME_NAME     value of "Theme Name:" in style.css, used to refuse deploying into the wrong theme.
+#                  If unset, the check only requires a "Theme Name:" header in style.css.
+#   SITE_URL       public URL logged after deploy, e.g. https://example.co.il/
+#                  If unset, the site response check is skipped.
+
+name: Deploy theme to SiteGround
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Commit SHA or tag to deploy (rollback). Leave empty to deploy the commit that triggered the run.'
+        required: false
+        default: ''
+        type: string
+
+# One upload at a time. A queued run waits instead of cancelling an rsync halfway.
+concurrency:
+  group: ${{ github.repository }}-theme-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Build and deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      THEME_NAME: ${{ vars.THEME_NAME }}
+      SITE_URL: ${{ vars.SITE_URL }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.sha }}
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          # No "cache: npm": the boilerplate .gitignore ignores package-lock.json,
+          # and setup-node fails with "Dependencies lock file is not found" when
+          # caching is on and no lock file is committed.
+
+      - name: Write throwaway project config
+        # "npm run build" runs scripts/generate-sftp.js first, which reads
+        # project.config.json. That file is gitignored because it holds the local
+        # FTP/SFTP password. Vite also reads filePrefix from it to name the
+        # compiled files (<filePrefix>-style.css, <filePrefix>-app.js). Without it Vite
+        # falls back to "theme-*", which functions.php does not load.
+        # Only the non-secret filePrefix is copied from project.config.example.json.
+        run: |
+          set -euo pipefail
+          prefix=$(node -e 'const c=require("./project.config.example.json"); if(!c.filePrefix) process.exit(1); process.stdout.write(String(c.filePrefix))')
+          printf '%s' "$prefix" | grep -Eq '^[A-Za-z0-9_-]+$' || { echo "filePrefix in project.config.example.json is missing or unexpected."; exit 1; }
+          echo "ASSET_PREFIX=$prefix" >> "$GITHUB_ENV"
+          cat > project.config.json << EOF
+          {
+            "clientName": "ci",
+            "filePrefix": "$prefix",
+            "sftp": {
+              "host": "127.0.0.1",
+              "username": "ci",
+              "password": "unused",
+              "remotePath": "/tmp/ci-unused",
+              "protocol": "sftp",
+              "port": 22
+            }
+          }
+          EOF
+
+      - name: Install dependencies
+        # npm ci needs package-lock.json. The boilerplate .gitignore ignores it,
+        # so commit the lock file (see SETUP.md) or this step falls back to npm install.
+        run: |
+          set -euo pipefail
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            echo "::warning::package-lock.json is not committed; falling back to npm install (versions are not pinned)."
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Build
+        run: npm run build
+
+      - name: Verify compiled assets
+        run: |
+          set -euo pipefail
+          missing=0
+          for f in "assets/css/${ASSET_PREFIX}-style.css" "assets/js/${ASSET_PREFIX}-app.js" style.css; do
+            if [ ! -s "$f" ]; then
+              echo "Missing runtime file: $f"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "The build did not produce the files the theme loads."
+            find assets -type f -print || true
+            exit 1
+          fi
+          if [ -n "$THEME_NAME" ]; then
+            grep -q "^Theme Name: ${THEME_NAME}" style.css || { echo "style.css Theme Name does not match THEME_NAME (${THEME_NAME})."; exit 1; }
+          else
+            grep -q "^Theme Name:" style.css || { echo "style.css has no Theme Name header."; exit 1; }
+            echo "THEME_NAME variable is not set; only checked that style.css has a Theme Name header."
+          fi
+          echo "Compiled assets are present."
+
+      - name: Deploy theme over SSH
+        env:
+          SG_HOST: ${{ secrets.SG_HOST }}
+          SG_PORT: ${{ secrets.SG_PORT }}
+          SG_USER: ${{ secrets.SG_USER }}
+          SG_SSH_KEY: ${{ secrets.SG_SSH_KEY }}
+          SG_THEME_PATH: ${{ secrets.SG_THEME_PATH }}
+        run: |
+          set -euo pipefail
+
+          reject() { echo "::error::$1"; exit 1; }
+
+          for v in SG_HOST SG_PORT SG_USER SG_SSH_KEY SG_THEME_PATH; do
+            [ -n "${!v}" ] || reject "$v is empty."
+          done
+          printf '%s' "$SG_HOST" | grep -Eq '^[A-Za-z0-9.-]+$' || reject "SG_HOST has unexpected characters."
+          printf '%s' "$SG_USER" | grep -Eq '^[A-Za-z0-9._-]+$' || reject "SG_USER has unexpected characters."
+          printf '%s' "$SG_PORT" | grep -Eq '^[0-9]+$' || reject "SG_PORT must be a number."
+          if [ -n "$THEME_NAME" ]; then
+            printf '%s' "$THEME_NAME" | grep -Eq "^[A-Za-z0-9 ._-]+$" || reject "THEME_NAME has unexpected characters."
+          fi
+          if [ "$SG_PORT" -lt 1 ] || [ "$SG_PORT" -gt 65535 ]; then reject "SG_PORT is out of range."; fi
+
+          # The destination must be exactly one theme directory under wp-content/themes.
+          path="${SG_THEME_PATH%/}"
+          printf '%s' "$path" | grep -Eq '^/[A-Za-z0-9._+/-]+$' || reject "SG_THEME_PATH is empty or has characters this workflow will not send to SSH."
+          case "$path" in
+            *..*) reject "SG_THEME_PATH must not contain '..'." ;;
+            */wp-content/themes/?*) ;;
+            *) reject "SG_THEME_PATH must be an absolute path under wp-content/themes/<theme-directory>." ;;
+          esac
+          rel="${path#*/wp-content/themes/}"
+          case "$rel" in
+            ''|*/*) reject "SG_THEME_PATH must be the theme directory itself, not a parent or a subdirectory." ;;
+          esac
+          echo "Theme directory name: ${rel}"
+
+          umask 077
+          mkdir -p "${HOME}/.ssh"
+          keyfile="${HOME}/.ssh/sg_deploy_key"
+          cleanup() { rm -f "$keyfile"; }
+          trap cleanup EXIT
+
+          printf '%s' "$SG_SSH_KEY" | tr -d '\r' > "$keyfile"
+          # A secret pasted as one line may contain the two characters \ and n.
+          if [ "$(grep -c '' "$keyfile" || true)" -le 1 ]; then
+            sed 's/\\n/\n/g' "$keyfile" > "${keyfile}.norm"
+            mv "${keyfile}.norm" "$keyfile"
+          fi
+          [ -z "$(tail -c 1 "$keyfile")" ] || echo >> "$keyfile"
+          chmod 600 "$keyfile"
+          grep -q -- '-----BEGIN .*PRIVATE KEY-----' "$keyfile" || reject "SG_SSH_KEY does not look like a private key. Include the BEGIN and END lines."
+
+          # known_hosts from ssh-keyscan, with retries. Fail if no host key is collected.
+          : > "${HOME}/.ssh/known_hosts"
+          for _ in 1 2 3; do
+            ssh-keyscan -T 15 -p "$SG_PORT" -H "$SG_HOST" >> "${HOME}/.ssh/known_hosts" 2>/dev/null || true
+            [ -s "${HOME}/.ssh/known_hosts" ] && break
+            sleep 5
+          done
+          [ -s "${HOME}/.ssh/known_hosts" ] || reject "ssh-keyscan could not collect the host key for SG_HOST on port SG_PORT."
+          chmod 644 "${HOME}/.ssh/known_hosts"
+
+          SSH_OPTS="-p ${SG_PORT} -i ${keyfile} -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${HOME}/.ssh/known_hosts"
+          remote="${SG_USER}@${SG_HOST}"
+
+          # shellcheck disable=SC2086
+          ssh $SSH_OPTS "$remote" true || reject "SSH login failed. Check SG_USER, SG_SSH_KEY, and that the public key is imported in SiteGround."
+
+          # Confirm the remote directory is this theme before rsync --delete.
+          # The remote command is built locally on purpose.
+          # shellcheck disable=SC2086,SC2029
+          ssh $SSH_OPTS "$remote" "theme='${path}' theme_name='${THEME_NAME}' sh -s" << 'REMOTE'
+          set -eu
+          parent=$(dirname "$theme")
+          if [ ! -d "$parent" ]; then
+            echo "The directory above the theme does not exist: $parent"
+            exit 1
+          fi
+          if [ -d "$theme" ]; then
+            if [ -f "$theme/style.css" ]; then
+              if [ -n "${theme_name}" ]; then
+                if ! grep -q "^Theme Name: ${theme_name}" "$theme/style.css"; then
+                  echo "Remote style.css is not the ${theme_name} theme. Refusing to upload."
+                  exit 1
+                fi
+              elif ! grep -q "^Theme Name:" "$theme/style.css"; then
+                echo "Remote style.css has no Theme Name header. Refusing to upload."
+                exit 1
+              fi
+            elif [ -n "$(find "$theme" -mindepth 1 -maxdepth 1 | head -n 1)" ]; then
+              echo "Remote directory is not empty and has no style.css. Refusing to upload."
+              exit 1
+            fi
+          else
+            mkdir "$theme"
+          fi
+          echo "Remote theme directory accepted."
+          REMOTE
+
+          # Runtime allowlist. First match wins; the final "- *" drops everything else.
+          # Excluded paths are also protected from deletion because --delete-excluded is NOT used.
+          cat > "${RUNNER_TEMP}/rsync-filter" << 'EOF'
+          - .*
+          - .git/
+          - .github/
+          - .vscode/
+          - .cursor/
+          - node_modules/
+          - src/
+          - scripts/
+          - docs/
+          - *.map
+          - project.config*.json
+          - package.json
+          - package-lock.json
+          - vite.config.js
+          - README.md
+          - AGENTS.md
+          + /inc/
+          + /inc/***
+          + /assets/
+          + /assets/***
+          + /languages/
+          + /languages/***
+          + /templates/
+          + /templates/***
+          + /template-parts/
+          + /template-parts/***
+          + /parts/
+          + /parts/***
+          + /patterns/
+          + /patterns/***
+          + /blocks/
+          + /blocks/***
+          + /*.php
+          + /style.css
+          + /rtl.css
+          + /theme.json
+          + /screenshot.png
+          + /screenshot.jpg
+          + /readme.txt
+          + /*.pot
+          - *
+          EOF
+
+          # --delete-after removes files inside the theme directory that the repo no
+          # longer has, only after new files are in place. Risk: a runtime file that
+          # exists only on the server (added by hand over FTP, or written by a plugin
+          # into the theme dir) is deleted. Scope is limited to SG_THEME_PATH by the
+          # checks above; excluded dev paths on the server are left alone.
+          # shellcheck disable=SC2086
+          rsync \
+            --recursive \
+            --links \
+            --perms \
+            --compress \
+            --checksum \
+            --human-readable \
+            --no-owner \
+            --no-group \
+            --omit-dir-times \
+            --safe-links \
+            --chmod=D755,F644 \
+            --delay-updates \
+            --delete-after \
+            --itemize-changes \
+            --timeout=120 \
+            --filter="merge ${RUNNER_TEMP}/rsync-filter" \
+            -e "ssh $SSH_OPTS" \
+            ./ \
+            "${remote}:${path}/"
+
+          echo "Theme upload finished."
+
+      - name: Purge SiteGround cache (non-fatal)
+        continue-on-error: true
+        env:
+          SG_HOST: ${{ secrets.SG_HOST }}
+          SG_PORT: ${{ secrets.SG_PORT }}
+          SG_USER: ${{ secrets.SG_USER }}
+          SG_SSH_KEY: ${{ secrets.SG_SSH_KEY }}
+          SG_THEME_PATH: ${{ secrets.SG_THEME_PATH }}
+        run: |
+          set -uo pipefail
+          path="${SG_THEME_PATH%/}"
+          # <wp-root>/wp-content/themes/<theme>  ->  <wp-root>
+          wp_root="${path%/wp-content/themes/*}"
+          case "$wp_root" in /*) ;; *) echo "Could not derive the WordPress root; skipping purge."; exit 0 ;; esac
+
+          umask 077
+          keyfile="${RUNNER_TEMP}/sg_purge_key"
+          trap 'rm -f "$keyfile"' EXIT
+          printf '%s' "$SG_SSH_KEY" | tr -d '\r' > "$keyfile"
+          [ -z "$(tail -c 1 "$keyfile")" ] || echo >> "$keyfile"
+          chmod 600 "$keyfile"
+
+          # wp sg purge is the documented Speed Optimizer WP-CLI command for the
+          # Dynamic, File-based and Object caches.
+          # shellcheck disable=SC2029
+          if ssh -p "$SG_PORT" -i "$keyfile" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=20 \
+               -o StrictHostKeyChecking=yes -o UserKnownHostsFile="${HOME}/.ssh/known_hosts" \
+               "${SG_USER}@${SG_HOST}" "cd '${wp_root}' && wp sg purge"; then
+            echo "SiteGround cache purged."
+          else
+            echo "::warning::wp sg purge did not succeed (WP-CLI or Speed Optimizer missing?). The deploy itself finished."
+          fi
+          exit 0
+
+      - name: Log site response (non-fatal)
+        continue-on-error: true
+        run: |
+          set +e
+          if [ -z "$SITE_URL" ]; then
+            echo "SITE_URL variable is not set; skipping the site response log."
+            exit 0
+          fi
+          # SiteGround bot protection may answer 202 or a captcha page to GitHub runners.
+          code=$(curl -sS -L --max-redirs 3 --max-time 30 -o /dev/null -w '%{http_code}' "${SITE_URL}?cb=${GITHUB_RUN_ID}")
+          echo "GET ${SITE_URL} -> HTTP ${code} (curl exit $?)"
+          exit 0
